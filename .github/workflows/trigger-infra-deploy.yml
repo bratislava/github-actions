@@ -28,6 +28,16 @@ on:
         required: false
         type: string
         default: master
+      image_tag:
+        description: >-
+          Exact image tag to deploy (e.g. "development-bb41f09"), usually the
+          tag the caller's build job just pushed or re-tagged. Empty = the
+          deploy picks the newest tag matching the unit's prefix. Only sent
+          when set, so callers that leave it empty keep working against a
+          deploy workflow without the image_tag input.
+        required: false
+        type: string
+        default: ""
 
 env:
   TARGET_REPO: bratislava/infrastructure-deployment-configuration
@@ -42,25 +52,31 @@ jobs:
       - name: Trigger infrastructure deployment
         env:
           GH_TOKEN: ${{ secrets.INFRA_DEPLOY_PAT }}
+          # Passed via env and assembled with jq, so the inputs are never
+          # interpolated into the script or the JSON body.
+          CLUSTER: ${{ inputs.cluster }}
+          APP: ${{ inputs.app }}
+          DISPATCH_REF: ${{ inputs.dispatch_ref }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          echo "Dispatching deploy for cluster=${{ inputs.cluster }} app=${{ inputs.app }}"
+          echo "Dispatching deploy for cluster=$CLUSTER app=$APP image_tag=${IMAGE_TAG:-<newest>}"
+
+          BODY=$(jq -n \
+            --arg ref "$DISPATCH_REF" \
+            --arg cluster "$CLUSTER" \
+            --arg app "$APP" \
+            --arg image_tag "$IMAGE_TAG" \
+            '{
+              ref: $ref,
+              inputs: ({cluster: $cluster, app: $app} + (if $image_tag != "" then {image_tag: $image_tag} else {} end)),
+              return_run_details: true
+            }')
 
           RESPONSE=$(curl --fail --request POST \
             --header "Accept: application/vnd.github.v3+json" \
             --header "Authorization: Bearer $GH_TOKEN" \
-            --data @- \
-            "https://api.github.com/repos/${{ env.TARGET_REPO }}/actions/workflows/${{ env.DEPLOY_WORKFLOW_FILE }}/dispatches" \
-            <<EOF
-          {
-            "ref": "${{ inputs.dispatch_ref }}",
-            "inputs": {
-              "cluster": "${{ inputs.cluster }}",
-              "app": "${{ inputs.app }}"
-            },
-            "return_run_details": true
-          }
-          EOF
-          )
+            --data "$BODY" \
+            "https://api.github.com/repos/${{ env.TARGET_REPO }}/actions/workflows/${{ env.DEPLOY_WORKFLOW_FILE }}/dispatches")
 
           RUN_ID=$(echo "$RESPONSE" | jq -r '.workflow_run_id // empty')
           if [ -z "$RUN_ID" ]; then
@@ -75,6 +91,7 @@ jobs:
       - name: Wait for triggered workflow to complete
         env:
           GH_TOKEN: ${{ secrets.INFRA_DEPLOY_PAT }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
           API_BASE="https://api.github.com/repos/${{ env.TARGET_REPO }}/actions"
           AUTH_HEADER="Authorization: Bearer $GH_TOKEN"
@@ -97,6 +114,7 @@ jobs:
               echo "### Infrastructure Deploy" >> $GITHUB_STEP_SUMMARY
               echo "- Cluster: \`${{ inputs.cluster }}\`" >> $GITHUB_STEP_SUMMARY
               echo "- App: \`${{ inputs.app }}\`" >> $GITHUB_STEP_SUMMARY
+              echo "- Image tag: \`${IMAGE_TAG:-newest matching prefix}\`" >> "$GITHUB_STEP_SUMMARY"
               echo "- Result: \`$CONCLUSION\`" >> $GITHUB_STEP_SUMMARY
               echo "- [Workflow run]($RUN_URL)" >> $GITHUB_STEP_SUMMARY
 
